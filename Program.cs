@@ -385,6 +385,8 @@ namespace ProxyShareApp {
     bool realExit = false;
     bool hideTipShown = false;
     bool lastOn = false;
+    bool recovering = false;
+    DateTime apMissingSince = DateTime.MinValue;
     string curSsid = "";
     int lastDevCount = 0;
     HashSet<string> lastDevices = new HashSet<string>();
@@ -778,13 +780,52 @@ namespace ProxyShareApp {
             ni.ShowBalloonTip(1500, on ? I18N.T("热点已开启", "Hotspot started") : I18N.T("热点已关闭", "Hotspot stopped"), body, ToolTipIcon.Info);
           } catch { }
         }
-        if (!on && desiredOn && chkKeep.Checked && !busy &&
+        if (!on && desiredOn && chkKeep.Checked && !busy && !recovering &&
             (DateTime.Now - lastTry).TotalSeconds > 6) {
           lastTry = DateTime.Now;
           Log.Write("auto re-arm (state: " + Tethering.StateText(mgr) + ")");
           StartShare();
         }
+        // 无线层卡死自愈：WinRT 显示 On 但软 AP 虚拟网卡消失超过 15 秒 → 停-冷却-开
+        bool apOk = on ? SoftApUp() : true;
+        if (on && !apOk) {
+          if (apMissingSince == DateTime.MinValue) apMissingSince = DateTime.Now;
+          else if (!recovering && !busy && (DateTime.Now - apMissingSince).TotalSeconds > 15) {
+            recovering = true;
+            Log.Write("radio wedge detected (state=On but SoftAP adapter missing) -> recovery bounce");
+            Task.Run(new Action(delegate {
+              try {
+                dynamic m2 = Tethering.GetManager(false);
+                Tethering.Stop(m2);
+                Thread.Sleep(10000);
+                dynamic m3 = Tethering.GetManager(true);
+                string res = Tethering.Start(m3);
+                Log.Write("recovery -> " + res);
+              } catch (Exception ex) { Log.Write("recovery ex: " + ex.Message); }
+              BeginInvoke(new Action(delegate {
+                recovering = false;
+                apMissingSince = DateTime.MinValue;
+                lastTry = DateTime.Now;
+                RefreshAll();
+              }));
+            }));
+          }
+        } else {
+          apMissingSince = DateTime.MinValue;
+        }
       } catch { }
+    }
+
+    // 软 AP（Wi-Fi Direct 虚拟网卡）是否真正在跑——真正广播 SSID 的是它
+    static bool SoftApUp() {
+      try {
+        foreach (NetworkInterface i in NetworkInterface.GetAllNetworkInterfaces()) {
+          if (i.OperationalStatus != OperationalStatus.Up) continue;
+          if ((i.Description ?? "").IndexOf("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+          if ((i.Name ?? "").StartsWith("本地连接*")) return true;
+        }
+      } catch { }
+      return false;
     }
 
     void OnSlowTick(object s, EventArgs e) {
