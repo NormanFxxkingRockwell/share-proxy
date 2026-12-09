@@ -387,6 +387,9 @@ namespace ProxyShareApp {
     bool lastOn = false;
     bool recovering = false;
     DateTime apMissingSince = DateTime.MinValue;
+    DateTime recoveringSince = DateTime.MinValue;
+    DateTime lastRecoveryAt = DateTime.MinValue;
+    int recoveryFails = 0;
     string curSsid = "";
     int lastDevCount = 0;
     HashSet<string> lastDevices = new HashSet<string>();
@@ -678,6 +681,7 @@ namespace ProxyShareApp {
     }
 
     void OnToggle(object s, EventArgs e) {
+      if (recovering) { SetStatus(I18N.T("自动修复中，稍候…", "Self-repairing, please wait…")); return; }
       if (busy) { SetStatus(I18N.T("正在处理，稍候…", "Busy, please wait…")); return; }
       dynamic mgr = Tethering.GetManager(false);
       if (Tethering.IsOn(mgr)) { desiredOn = false; StopShare(); }
@@ -758,8 +762,14 @@ namespace ProxyShareApp {
       try {
         dynamic mgr = Tethering.GetManager(false);
         bool on = Tethering.IsOn(mgr);
-        lblState.Text = on ? I18N.T("● 共享已开启", "● Sharing ON") : I18N.T("○ 共享已关闭", "○ Sharing OFF");
-        lblState.ForeColor = on ? Color.Green : Color.Gray;
+        if (recovering) {
+          lblState.Text = I18N.T("⚙ 自动修复无线层…", "⚙ Repairing radio layer…");
+          lblState.ForeColor = Color.DarkOrange;
+        } else {
+          lblState.Text = on ? I18N.T("● 共享已开启", "● Sharing ON") : I18N.T("○ 共享已关闭", "○ Sharing OFF");
+          lblState.ForeColor = on ? Color.Green : Color.Gray;
+        }
+        btnToggle.Enabled = !recovering && !busy;
         btnToggle.Text = on ? I18N.T("关闭共享", "Stop sharing") : I18N.T("开启共享", "Start sharing");
         miToggle.Text = btnToggle.Text;
         UpdateShareSrc();
@@ -788,10 +798,20 @@ namespace ProxyShareApp {
         }
         // 无线层卡死自愈：WinRT 显示 On 但软 AP 虚拟网卡消失超过 15 秒 → 停-冷却-开
         bool apOk = on ? SoftApUp() : true;
+        // 看门狗：自愈线程若被卡死的 WinRT 调用挂住，2 分钟后强制复位标志位，避免永久躺平
+        if (recovering && (DateTime.Now - recoveringSince).TotalSeconds > 120) {
+          Log.Write("recovery watchdog: cleared stuck flag after 120s");
+          recovering = false;
+          apMissingSince = DateTime.MinValue;
+          recoveryFails++;
+        }
         if (on && !apOk) {
           if (apMissingSince == DateTime.MinValue) apMissingSince = DateTime.Now;
-          else if (!recovering && !busy && (DateTime.Now - apMissingSince).TotalSeconds > 15) {
+          else if (!recovering && !busy && (DateTime.Now - apMissingSince).TotalSeconds > 15 &&
+                   (DateTime.Now - lastRecoveryAt).TotalSeconds > (recoveryFails >= 3 ? 300 : 45)) {
             recovering = true;
+            recoveringSince = DateTime.Now;
+            lastRecoveryAt = DateTime.Now;
             Log.Write("radio wedge detected (state=On but SoftAP adapter missing) -> recovery bounce");
             Task.Run(new Action(delegate {
               try {
@@ -806,6 +826,13 @@ namespace ProxyShareApp {
                 recovering = false;
                 apMissingSince = DateTime.MinValue;
                 lastTry = DateTime.Now;
+                if (SoftApUp()) {
+                  if (recoveryFails > 0) Log.Write("recovery verified OK");
+                  recoveryFails = 0;
+                } else {
+                  recoveryFails++;
+                  Log.Write("recovery left SoftAP missing (consecutive fails: " + recoveryFails + ")");
+                }
                 RefreshAll();
               }));
             }));
