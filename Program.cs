@@ -310,7 +310,56 @@ namespace ProxyShareApp {
       } finally { Monitor.Exit(_lk); }
     }
 
-    // 三级自愈：Wi-Fi 射频硬重启（免管理员，Windows.Devices.Radios）
+    // 二级自愈：派生全新 PowerShell 进程做 stop→冷却→start（深卡死时只有新进程能复活软 AP）
+    public static void ExternalBounce() {
+      try {
+        string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ProxyHotspotShare");
+        System.IO.Directory.CreateDirectory(dir);
+        string file = System.IO.Path.Combine(dir, "bounce.ps1");
+        System.IO.File.WriteAllText(file, BounceScript, new System.Text.UTF8Encoding(true));
+        System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
+          "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + file + "\"");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi)) {
+          if (p == null) { Log.Write("external bounce: spawn failed"); return; }
+          if (!p.WaitForExit(120000)) {
+            try { p.Kill(); } catch { }
+            Log.Write("external bounce: timeout 120s, killed");
+            return;
+          }
+          Log.Write("external bounce exit=" + p.ExitCode);
+        }
+      } catch (Exception ex) { Log.Write("external bounce ex: " + ex.Message); }
+    }
+
+    const string BounceScript = @"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($t, $rt) { $n = $asTaskGeneric.MakeGenericMethod($rt).Invoke($null, @($t)); if (-not $n.Wait(25000)) { throw 'timeout' }; $n.Result }
+$null = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
+$null = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime]
+function PickProfile() {
+  $ps = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()
+  $t = $ps | Where-Object { $_.ProfileName -match '0dcloud|meta|clash|mihomo|sing-box|tun' } | Select-Object -First 1
+  if (-not $t) { $t = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile() }
+  return $t
+}
+$target = PickProfile
+if (-not $target) { exit 1 }
+$tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($target)
+if ($tm.TetheringOperationalState -ne 'Off') { $null = Await ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) }
+Start-Sleep -Seconds 8
+$target = PickProfile
+if (-not $target) { exit 2 }
+$tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($target)
+$r = Await ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
+if ($r -eq $null -or $r.Status.ToString() -ne 'Success') { exit 3 }
+exit 0
+";
+
+    // 三级自愈（备用）：Wi-Fi 射频硬重启（免管理员，Windows.Devices.Radios）
     public static void RadioCycle() {
       try {
         Type radioType = Type.GetType("Windows.Devices.Radios.Radio, Windows.Devices.Radios, ContentType=WindowsRuntime");
@@ -881,22 +930,26 @@ namespace ProxyShareApp {
         if (on && !apOk) {
           if (apMissingSince == DateTime.MinValue) apMissingSince = DateTime.Now;
           else if (!recovering && !busy && (DateTime.Now - apMissingSince).TotalSeconds > 15 &&
-                   (DateTime.Now - lastRecoveryAt).TotalSeconds > (recoveryFails >= 3 ? 300 : 45)) {
+                   (DateTime.Now - lastRecoveryAt).TotalSeconds > (recoveryFails >= 6 ? 600 : 45)) {
             recovering = true;
             recoveringSince = DateTime.Now;
             lastRecoveryAt = DateTime.Now;
-            bool radioMode = recoveryFails >= 3;   // 弹跳连续失败 3 次 → 射频硬重启
+            // 实测规律：进程内弹跳救不活深卡死（本进程的 WinRT 会话已被污染），新进程 stop/start 一发入魂
+            bool external = recoveryFails >= 1;
             Log.Write("radio wedge detected (state=On but SoftAP adapter missing) -> " +
-                      (radioMode ? "radio restart + bounce" : "recovery bounce"));
+                      (external ? "external fresh-process bounce" : "in-process bounce"));
             Task.Run(new Action(delegate {
               try {
-                if (radioMode) Tethering.RadioCycle();
-                dynamic m2 = Tethering.GetManager(false);
-                Tethering.Stop(m2);
-                Thread.Sleep(10000);
-                dynamic m3 = Tethering.GetManager(true);
-                string res = Tethering.Start(m3);
-                Log.Write("recovery -> " + res);
+                if (external) {
+                  Tethering.ExternalBounce();
+                } else {
+                  dynamic m2 = Tethering.GetManager(false);
+                  Tethering.Stop(m2);
+                  Thread.Sleep(10000);
+                  dynamic m3 = Tethering.GetManager(true);
+                  string res = Tethering.Start(m3);
+                  Log.Write("recovery -> " + res);
+                }
               } catch (Exception ex) { Log.Write("recovery ex: " + ex.Message); }
               BeginInvoke(new Action(delegate {
                 recovering = false;
