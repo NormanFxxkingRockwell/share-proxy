@@ -114,11 +114,25 @@ namespace ProxyShareApp {
         ParameterInfo[] ps = m.GetParameters();
         if (ps.Length != 1 || ps[0].ParameterType.Name != "IAsyncOperation`1") continue;
         dynamic t = m.MakeGenericMethod(rt).Invoke(null, new object[] { (object)asyncOp });
-        t.Wait(30000);
+        if (!t.Wait(30000)) throw new InvalidOperationException("WinRT async timeout (30s)");
         return t.Result;
       }
       throw new InvalidOperationException("AsTask<IAsyncOperation<TResult>> not found");
     }
+    // 通用：任意 IAsyncOperation<TResult> → 25 秒超时的 Result（TResult 可为任意 WinRT 类型）
+    public static object AwaitType(object asyncOp, Type resultType) {
+      if (asyncOp == null) return null;
+      foreach (MethodInfo m in ExtType().GetMethods()) {
+        if (m.Name != "AsTask" || !m.IsGenericMethodDefinition) continue;
+        ParameterInfo[] ps = m.GetParameters();
+        if (ps.Length != 1 || ps[0].ParameterType.Name != "IAsyncOperation`1") continue;
+        dynamic t = m.MakeGenericMethod(resultType).Invoke(null, new object[] { asyncOp });
+        if (!t.Wait(25000)) throw new InvalidOperationException("WinRT async timeout (25s)");
+        return t.Result;
+      }
+      throw new InvalidOperationException("AsTask<IAsyncOperation<TResult>> not found");
+    }
+
     public static IEnumerable GetProfiles() {
       Type t = WinType("Windows.Networking.Connectivity.NetworkInformation");
       object r = t.GetMethod("GetConnectionProfiles").Invoke(null, null);
@@ -270,7 +284,8 @@ namespace ProxyShareApp {
     }
 
     public static dynamic GetManager(bool refresh) {
-      lock (_lk) {
+      if (!Monitor.TryEnter(_lk, 2000)) return _mgr;  // 锁被挂住的线程长期占用时退回缓存，避免线程堆积
+      try {
         if (_mgr != null && !refresh) return _mgr;
         dynamic p = FindShareProfile();
         if (p == null) return _mgr;
@@ -292,7 +307,34 @@ namespace ProxyShareApp {
           }
         } catch { }
         return _mgr;
-      }
+      } finally { Monitor.Exit(_lk); }
+    }
+
+    // 三级自愈：Wi-Fi 射频硬重启（免管理员，Windows.Devices.Radios）
+    public static void RadioCycle() {
+      try {
+        Type radioType = Type.GetType("Windows.Devices.Radios.Radio, Windows.Devices.Radios, ContentType=WindowsRuntime");
+        Type stateType = Type.GetType("Windows.Devices.Radios.RadioState, Windows.Devices.Radios, ContentType=WindowsRuntime");
+        Type ivvDef = Type.GetType("Windows.Foundation.Collections.IVectorView`1, Windows.Foundation.Collections, ContentType=WindowsRuntime");
+        if (radioType == null || stateType == null || ivvDef == null) { Log.Write("radio: WinRT types unavailable"); return; }
+        Type listType = ivvDef.MakeGenericType(radioType);
+        object radiosObj = WinRt.AwaitType(radioType.GetMethod("GetRadiosAsync").Invoke(null, null), listType);
+        IEnumerable radios = radiosObj as IEnumerable;
+        if (radios == null) { Log.Write("radio: no radios list"); return; }
+        dynamic wifi = null;
+        foreach (object r in radios) {
+          try { dynamic d = r; if (d != null && d.Kind.ToString() == "WiFi") { wifi = d; break; } } catch { }
+        }
+        if (wifi == null) { Log.Write("radio: no WiFi radio"); return; }
+        Log.Write("radio cycle: off (was " + wifi.State.ToString() + ")");
+        object off = Enum.Parse(stateType, "Off");
+        object on = Enum.Parse(stateType, "On");
+        WinRt.AwaitType(wifi.SetStateAsync(off), stateType);   // dynamic 调用保证投影正确
+        Thread.Sleep(4000);
+        WinRt.AwaitType(wifi.SetStateAsync(on), stateType);
+        Thread.Sleep(8000);
+        Log.Write("radio cycle: state now " + wifi.State.ToString());
+      } catch (Exception ex) { Log.Write("radio cycle ex: " + ex.Message); }
     }
 
     public static bool IsOn(dynamic mgr) {
@@ -390,6 +432,13 @@ namespace ProxyShareApp {
     DateTime recoveringSince = DateTime.MinValue;
     DateTime lastRecoveryAt = DateTime.MinValue;
     int recoveryFails = 0;
+    // 后台状态轮询（UI 线程零 WinRT）
+    System.Threading.Timer pollTimer;
+    volatile bool pollOn = false;
+    volatile string pollState = "?";
+    DateTime lastPollOk = DateTime.MinValue;
+    bool keepChecked = true;
+    int pollBusyFlag = 0;
     string curSsid = "";
     int lastDevCount = 0;
     HashSet<string> lastDevices = new HashSet<string>();
@@ -487,6 +536,7 @@ namespace ProxyShareApp {
       netTimer = new System.Windows.Forms.Timer(); netTimer.Interval = 3000; netTimer.Tick += new EventHandler(OnSlowTick);
       devTimer = new System.Windows.Forms.Timer(); devTimer.Interval = 2000; devTimer.Tick += new EventHandler(OnDevTick);
       bootTimer = new System.Windows.Forms.Timer(); bootTimer.Interval = 700; bootTimer.Tick += new EventHandler(OnBoot);
+      pollTimer = new System.Threading.Timer(PollThread, null, 300, 1000);
       bootTimer.Start();
 
       // wake channel: re-launching the exe brings the window back
@@ -653,9 +703,8 @@ namespace ProxyShareApp {
       LoadCurrentConfig();
       RefreshAll();
       desiredOn = true;
-      dynamic mgr = Tethering.GetManager(false);
-      Log.Write("OnBoot: state=" + Tethering.StateText(mgr));
-      if (!Tethering.IsOn(mgr)) {
+      Log.Write("OnBoot: state=" + pollState);
+      if (!pollOn) {
         SetStatus(I18N.T("正在自动开启共享…", "Auto-starting sharing…"));
         StartShare();
       } else {
@@ -665,26 +714,30 @@ namespace ProxyShareApp {
     }
 
     void LoadCurrentConfig() {
-      try {
-        dynamic mgr = Tethering.GetManager(false);
-        if (mgr == null) { Log.Write("LoadConfig: no manager"); return; }
-        object cur = WinRt.Call(mgr, "GetCurrentAccessPointConfiguration");
-        if (cur == null) { Log.Write("LoadConfig: no current config"); return; }
-        string s = WinRt.GetStrProp(cur, "Ssid");
-        string p2 = WinRt.GetStrProp(cur, "Passphrase");
-        Log.Write("LoadConfig: ssid=" + (s ?? "<null>") + " pass=" + (string.IsNullOrEmpty(p2) ? "<null>" : "(" + p2.Length + ")"));
-        txtSsid.Text = s ?? "";
-        txtPass.Text = p2 ?? "";
-        curSsid = s ?? "";
-        cfgDirty = false;
-      } catch (Exception ex) { Log.Write("LoadConfig ex: " + ex.ToString()); }
+      Task.Run(new Action(delegate {
+        try {
+          dynamic mgr = Tethering.GetManager(false);
+          if (mgr == null) { Log.Write("LoadConfig: no manager"); return; }
+          object cur = WinRt.Call(mgr, "GetCurrentAccessPointConfiguration");
+          if (cur == null) { Log.Write("LoadConfig: no current config"); return; }
+          string s = WinRt.GetStrProp(cur, "Ssid");
+          string p2 = WinRt.GetStrProp(cur, "Passphrase");
+          Log.Write("LoadConfig: ssid=" + (s ?? "<null>") + " pass=" + (string.IsNullOrEmpty(p2) ? "<null>" : "(" + p2.Length + ")"));
+          string s0 = s ?? ""; string p0 = p2 ?? "";
+          BeginInvoke(new Action(delegate {
+            txtSsid.Text = s0;
+            txtPass.Text = p0;
+            curSsid = s0;
+            cfgDirty = false;
+          }));
+        } catch (Exception ex) { Log.Write("LoadConfig ex: " + ex.Message); }
+      }));
     }
 
     void OnToggle(object s, EventArgs e) {
       if (recovering) { SetStatus(I18N.T("自动修复中，稍候…", "Self-repairing, please wait…")); return; }
       if (busy) { SetStatus(I18N.T("正在处理，稍候…", "Busy, please wait…")); return; }
-      dynamic mgr = Tethering.GetManager(false);
-      if (Tethering.IsOn(mgr)) { desiredOn = false; StopShare(); }
+      if (pollOn) { desiredOn = false; StopShare(); }
       else { desiredOn = true; StartShare(); }
     }
 
@@ -760,14 +813,17 @@ namespace ProxyShareApp {
 
     void OnFastTick(object s, EventArgs e) {
       try {
-        dynamic mgr = Tethering.GetManager(false);
-        bool on = Tethering.IsOn(mgr);
+        bool on = pollOn;                                   // 只读缓存，UI 线程零 WinRT
+        bool stale = (DateTime.Now - lastPollOk).TotalSeconds > 8;
+        keepChecked = chkKeep.Checked;
         if (recovering) {
           lblState.Text = I18N.T("⚙ 自动修复无线层…", "⚙ Repairing radio layer…");
           lblState.ForeColor = Color.DarkOrange;
         } else {
-          lblState.Text = on ? I18N.T("● 共享已开启", "● Sharing ON") : I18N.T("○ 共享已关闭", "○ Sharing OFF");
-          lblState.ForeColor = on ? Color.Green : Color.Gray;
+          lblState.Text = on
+            ? I18N.T("● 共享已开启", "● Sharing ON") + (stale ? I18N.T(" ｜ 状态探测超时", " | probe stale") : "")
+            : I18N.T("○ 共享已关闭", "○ Sharing OFF");
+          lblState.ForeColor = on ? (stale ? Color.DarkOrange : Color.Green) : Color.Gray;
         }
         btnToggle.Enabled = !recovering && !busy;
         btnToggle.Text = on ? I18N.T("关闭共享", "Stop sharing") : I18N.T("开启共享", "Start sharing");
@@ -790,21 +846,38 @@ namespace ProxyShareApp {
             ni.ShowBalloonTip(1500, on ? I18N.T("热点已开启", "Hotspot started") : I18N.T("热点已关闭", "Hotspot stopped"), body, ToolTipIcon.Info);
           } catch { }
         }
-        if (!on && desiredOn && chkKeep.Checked && !busy && !recovering &&
-            (DateTime.Now - lastTry).TotalSeconds > 6) {
-          lastTry = DateTime.Now;
-          Log.Write("auto re-arm (state: " + Tethering.StateText(mgr) + ")");
-          StartShare();
-        }
-        // 无线层卡死自愈：WinRT 显示 On 但软 AP 虚拟网卡消失超过 15 秒 → 停-冷却-开
-        bool apOk = on ? SoftApUp() : true;
-        // 看门狗：自愈线程若被卡死的 WinRT 调用挂住，2 分钟后强制复位标志位，避免永久躺平
+      } catch { }
+    }
+
+    // 后台轮询线程：唯一允许做 WinRT 状态探测的地方；挂住时由 pollBusyFlag 防重入，UI 永不阻塞
+    void PollThread(object s) {
+      if (Interlocked.CompareExchange(ref pollBusyFlag, 1, 0) != 0) return;
+      try {
+        bool on = false; string st = "?";
+        try {
+          dynamic mgr = Tethering.GetManager(false);
+          on = Tethering.IsOn(mgr);
+          st = Tethering.StateText(mgr);
+          lastPollOk = DateTime.Now;
+        } catch { }
+        pollOn = on;
+        pollState = st;
+        // 看门狗：自愈线程被挂住的 WinRT 调用卡死时，2 分钟强制复位标志位
         if (recovering && (DateTime.Now - recoveringSince).TotalSeconds > 120) {
           Log.Write("recovery watchdog: cleared stuck flag after 120s");
           recovering = false;
           apMissingSince = DateTime.MinValue;
           recoveryFails++;
         }
+        // 保活
+        if (!on && desiredOn && keepChecked && !busy && !recovering &&
+            (DateTime.Now - lastTry).TotalSeconds > 6) {
+          lastTry = DateTime.Now;
+          Log.Write("auto re-arm (state: " + st + ")");
+          try { BeginInvoke(new Action(StartShare)); } catch { }
+        }
+        // 无线层卡死自愈：WinRT 显示 On 但软 AP 虚拟网卡消失超 15 秒
+        bool apOk = on ? SoftApUp() : true;
         if (on && !apOk) {
           if (apMissingSince == DateTime.MinValue) apMissingSince = DateTime.Now;
           else if (!recovering && !busy && (DateTime.Now - apMissingSince).TotalSeconds > 15 &&
@@ -812,9 +885,12 @@ namespace ProxyShareApp {
             recovering = true;
             recoveringSince = DateTime.Now;
             lastRecoveryAt = DateTime.Now;
-            Log.Write("radio wedge detected (state=On but SoftAP adapter missing) -> recovery bounce");
+            bool radioMode = recoveryFails >= 3;   // 弹跳连续失败 3 次 → 射频硬重启
+            Log.Write("radio wedge detected (state=On but SoftAP adapter missing) -> " +
+                      (radioMode ? "radio restart + bounce" : "recovery bounce"));
             Task.Run(new Action(delegate {
               try {
+                if (radioMode) Tethering.RadioCycle();
                 dynamic m2 = Tethering.GetManager(false);
                 Tethering.Stop(m2);
                 Thread.Sleep(10000);
@@ -840,7 +916,9 @@ namespace ProxyShareApp {
         } else {
           apMissingSince = DateTime.MinValue;
         }
-      } catch { }
+      } finally {
+        Interlocked.Exchange(ref pollBusyFlag, 0);
+      }
     }
 
     // 软 AP（Wi-Fi Direct 虚拟网卡）是否真正在跑——真正广播 SSID 的是它
@@ -856,10 +934,7 @@ namespace ProxyShareApp {
     }
 
     void OnSlowTick(object s, EventArgs e) {
-      try {
-        dynamic mgr = Tethering.GetManager(true);
-        UpdateNetInfo();
-      } catch { }
+      try { UpdateNetInfo(); } catch { }
     }
 
     void OnDevTick(object s, EventArgs e) {
